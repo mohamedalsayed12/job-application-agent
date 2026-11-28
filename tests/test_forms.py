@@ -167,18 +167,15 @@ async def test_wrong_admin_key_headers_are_limited_like_the_login_form(client: h
     for _ in range(10):
         assert (await client.get("/admin/quality", headers={"X-Admin-Key": "wrong"})).status_code == 401
     assert (await client.get("/admin/quality", headers={"X-Admin-Key": ADMIN})).status_code == 429
-    refused = await client.post(
-        "/admin/accounts/set-password-link", data={"email": "no@example.com"}, headers={"X-Admin-Key": ADMIN}
-    )
-    assert refused.status_code == 429
     assert (await _post_from(client, "/admin/login", "/admin/login", {"admin_key": ADMIN})).status_code == 429
 
 
-async def test_wrong_keys_on_a_form_post_header_also_count(client: httpx.AsyncClient) -> None:
-    for _ in range(10):
-        response = await client.post("/login", data={"email": EMAIL, "password": PASSWORD}, headers={"X-Admin-Key": "x"})
+async def test_an_admin_key_header_on_a_form_post_is_ignored(client: httpx.AsyncClient) -> None:
+    # Since D62 the header no longer skips the form token, so on a POST it is never checked:
+    # even the right key gets no further than a missing token, and a wrong one reveals nothing.
+    for key in ("x", ADMIN):
+        response = await client.post("/login", data={"email": EMAIL, "password": PASSWORD}, headers={"X-Admin-Key": key})
         assert response.status_code == 403
-    assert (await client.get("/admin/quality", headers={"X-Admin-Key": ADMIN})).status_code == 429
 
 
 async def test_a_script_with_the_right_key_is_not_limited(client: httpx.AsyncClient) -> None:

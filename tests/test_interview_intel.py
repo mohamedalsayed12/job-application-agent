@@ -14,7 +14,7 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.accounts import throttle
-from app.ai.anthropic import INTERVIEW_TIMEOUT_S, send_anthropic_request
+from app.ai.anthropic import AI_TIMEOUT_S, INTERVIEW_TIMEOUT_S, send_anthropic_request
 from app.api.forms import require_csrf
 from app.core.config import Settings, get_settings
 from app.core.db import get_db
@@ -143,7 +143,7 @@ class _MultiApify(_Apify):
         return httpx.Response(404, json={"error": "unexpected"})
 
 
-async def test_shared_ai_timeout_stays_at_ten_seconds() -> None:
+async def test_ai_calls_use_the_shared_timeout_unless_given_one() -> None:
     seen: list[float] = []
 
     class _Gateway:
@@ -156,7 +156,7 @@ async def test_shared_ai_timeout_stays_at_ten_seconds() -> None:
     await send_anthropic_request(
         gateway, {"model": "m"}, api_key="k", fallback_model="m", timeout_s=INTERVIEW_TIMEOUT_S
     )
-    assert seen == [10.0, INTERVIEW_TIMEOUT_S]
+    assert seen == [AI_TIMEOUT_S, INTERVIEW_TIMEOUT_S]
 
 
 def test_role_key_collapses_case_and_space() -> None:
