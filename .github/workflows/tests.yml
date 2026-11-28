@@ -1,0 +1,37 @@
+name: tests
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+
+jobs:
+  pytest:
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    services:
+      postgres:
+        image: postgres:16
+        env:
+          POSTGRES_USER: jaa
+          POSTGRES_PASSWORD: jaa
+          POSTGRES_DB: jaa
+        ports:
+          - 5436:5432
+        options: >-
+          --health-cmd "pg_isready -U jaa -d jaa"
+          --health-interval 3s
+          --health-timeout 5s
+          --health-retries 10
+    env:
+      # tests/conftest.py swaps the database name for job_app_agent_test and creates it.
+      DATABASE_URL: postgresql+psycopg://jaa:jaa@localhost:5436/jaa
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v6
+        with:
+          version: "0.9.5"
+      - run: uv sync --frozen
+      # The extension test loads the real extension, which needs a headed Chromium.
+      - run: uv run playwright install --with-deps chromium
+      - run: xvfb-run -a uv run pytest -q

@@ -42,7 +42,6 @@ from app.models import (
     ExtensionDevice,
     FormQuestion,
     Job,
-    JobFreshness,
 )
 from app.outreach.auto import drafts_waiting
 
