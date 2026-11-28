@@ -27,7 +27,7 @@ import re
 import uuid
 from collections import Counter, defaultdict
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from datetime import datetime, timedelta
 from decimal import Decimal
 from html.parser import HTMLParser
@@ -37,6 +37,7 @@ from urllib.parse import parse_qsl, urlencode, urljoin, urlsplit, urlunsplit
 from sqlalchemy import select
 from sqlalchemy.orm import Session
 
+from app.applicants.levels import Levels
 from app.budget.gate import BudgetGate, BudgetWait, SpendEstimate
 from app.cleaning.clean import clean_run, close_stale
 from app.cleaning.normalize import _iso_date
@@ -46,9 +47,11 @@ from app.fetch.gateway import FetchGateway, FetchRefusal, FetchRequest, FetchRes
 from app.fetch.policy import host_matches_suffix
 from app.indeed import _core_role
 from app.linkedin import Search, searches
-from app.matching.match import SkillFit, match_by_skills, match_role, worth_judging
+from app.matching import semantic
+from app.matching.match import SkillFit, TitleMeaning, match_by_skills, match_role, worth_judging
 from app.matching.titles import clean_html
 from app.models import (
+    ExperienceLevel,
     ApplicantPreference,
     ApplicantSkill,
     FetchOutcome,
@@ -163,21 +166,34 @@ def core_role(role: str) -> str:
     return _core_role(cleaned) or cleaned
 
 
+ENTRY_ONLY: Levels = frozenset({ExperienceLevel.entry})
+
+
+def title_meaning() -> TitleMeaning:
+    """Title closeness as matching computes it (D67), so a job kept here is one matching can show."""
+    return TitleMeaning(semantic.local_embedder)
+
+
 @dataclass(frozen=True, slots=True)
 class Wanted:
-    """What the people behind one search want: their role, and the skills on their profiles."""
+    """What the people behind one search want: their role, the levels they chose, and the skills on their profiles.
+
+    The Google query asks for entry-level jobs, so without saved levels the search is read as entry level.
+    """
 
     role: str
+    levels: Levels = ENTRY_ONLY
     skills: frozenset[uuid.UUID] = frozenset()
     labels: dict[str, LabelEntry] = field(default_factory=dict)
 
 
-def job_fit(title: str, description: str | None, wanted: Wanted) -> str | None:
+def job_fit(title: str, description: str | None, wanted: Wanted, meaning: TitleMeaning | None = None) -> str | None:
     """How a job fits: "exact" or "similar" title, or "skills" for a different title with the same skillset.
 
     The same rules matching uses, so a job kept here is one matching can show. None when it does not fit.
     """
-    found = match_role(title, description, [core_role(wanted.role)])
+    meaning = meaning or title_meaning()
+    found = match_role(title, description, [core_role(wanted.role)], wanted.levels, meaning)
     if found is not None:
         return found.kind.value
     if not wanted.skills or not wanted.labels:
@@ -188,14 +204,17 @@ def job_fit(title: str, description: str | None, wanted: Wanted) -> str | None:
         missing=[str(skill) for skill in named - wanted.skills],
         on_profile=True,
     )
-    found = match_by_skills(title, description, fit, level=None)
+    found = match_by_skills(title, description, fit, wanted.levels)
     return found.kind.value if found is not None else None
 
 
-def link_looks_like_role(text: str, role: str) -> bool:
+def link_looks_like_role(
+    text: str, role: str, levels: Levels = ENTRY_ONLY, meaning: TitleMeaning | None = None
+) -> bool:
     """A careers-page link worth opening: it fits the role or shares a word with it, and is not a different job."""
     core = core_role(role)
-    return match_role(text, None, [core]) is not None or worth_judging(text, [core])
+    meaning = meaning or title_meaning()
+    return match_role(text, None, [core], levels, meaning) is not None or worth_judging(text, [core], levels, meaning)
 
 
 def wanted_by_search(session: Session, applicant_ids: set[uuid.UUID] | None) -> dict[tuple[str, str], Wanted]:
@@ -214,7 +233,7 @@ def wanted_by_search(session: Session, applicant_ids: set[uuid.UUID] | None) -> 
         for role in preference.target_roles:
             for location in preference.locations or ["United Kingdom"]:
                 skills[(role.strip().lower(), location.strip().lower())] |= held[preference.applicant_id]
-    return {key: Wanted(key[0], frozenset(found), labels) for key, found in skills.items()}
+    return {key: Wanted(key[0], skills=frozenset(found), labels=labels) for key, found in skills.items()}
 
 
 def copied_from_linkedin_or_indeed(posting: dict[str, Any], page_url: str) -> bool:
@@ -327,22 +346,35 @@ def _job_postings(data: object, depth: int = 0) -> list[dict[str, Any]]:
     return _job_postings(data.get("@graph"), depth + 1)
 
 
-def job_links(links: list[tuple[str, str]], page_url: str, role: str) -> list[str]:
+def job_links(
+    links: list[tuple[str, str]],
+    page_url: str,
+    role: str,
+    levels: Levels = ENTRY_ONLY,
+    meaning: TitleMeaning | None = None,
+) -> list[str]:
     """Links on a careers page, on the same site, whose text (or path) looks like the role."""
     site = site_of(_host(page_url))
     found: dict[str, str] = {}
+    meaning = meaning or title_meaning()
     for href, text in links:
         url = urljoin(page_url, href)
         if not url.startswith("https://") or site_of(_host(url)) != site:
             continue
         label = text or re.sub(r"[-_/]+", " ", urlsplit(url).path)
-        if link_looks_like_role(label, role):
+        if link_looks_like_role(label, role, levels, meaning):
             found.setdefault(canonical_url(url), url)
     return list(found.values())
 
 
 def _rejection(
-    posting: dict[str, Any], page_url: str, wanted: Wanted, *, now: datetime, max_age_days: int
+    posting: dict[str, Any],
+    page_url: str,
+    wanted: Wanted,
+    *,
+    now: datetime,
+    max_age_days: int,
+    meaning: TitleMeaning | None = None,
 ) -> str | None:
     """Why a job on a company page is not kept, or None when it is."""
     if copied_from_linkedin_or_indeed(posting, page_url):
@@ -352,7 +384,7 @@ def _rejection(
     description = clean_html(_text(posting.get("description")))
     if not description:
         return "no description"
-    if job_fit(clean_html(_text(posting.get("title"))), description, wanted) is None:
+    if job_fit(clean_html(_text(posting.get("title"))), description, wanted, meaning) is None:
         return "not the role or its skillset"
     closes = _iso_date(posting.get("validThrough"))
     if closes is not None and closes <= now:
@@ -387,17 +419,20 @@ async def collect_careers(
     due = due_searches(
         session,
         SOURCE,
-        searches(session, applicants),
+        searches(session, applicants, per_person=None),
         now=now(),
         every_hours=settings.careers_every_hours,
         settings=settings,
     )
     if not due:
         return report
+    meaning = title_meaning()
     for item in due:
         search = item.search
         started = now()
-        hunt = _Hunt(gateway, key, settings, now, wanted.get((search.role.lower(), search.location.lower())))
+        found = wanted.get((search.role.lower(), search.location.lower())) or Wanted(search.role)
+        # The search carries the levels of everyone behind it (D63); a search with none stays entry level.
+        hunt = _Hunt(gateway, key, settings, now, replace(found, levels=search.levels or ENTRY_ONLY), meaning)
         await hunt.run(search, gate, persist)
         if hunt.google_pages == 0 and hunt.out_of_budget:
             report.stopped_by = "budget"
@@ -481,9 +516,11 @@ class _Hunt:
         settings: Settings,
         now: Callable[[], datetime],
         wanted: Wanted | None,
+        meaning: TitleMeaning | None = None,
     ) -> None:
         self.gateway, self.key, self.settings, self.now = gateway, key, settings, now
         self.wanted = wanted
+        self.meaning = meaning or title_meaning()
         self.items: list[dict[str, Any]] = []
         self.skipped: Counter[str] = Counter()
         self.seen: set[str] = set()
@@ -593,21 +630,31 @@ class _Hunt:
             self.skipped["no job on page"] += 1
             return
         # A careers page that lists jobs: open the ones whose link names the role, as a person would.
-        for link in job_links(links, page.url, search.role)[: self.settings.careers_links_per_site]:
+        levels = self.wanted.levels if self.wanted else (search.levels or ENTRY_ONLY)
+        found = job_links(links, page.url, search.role, levels, self.meaning)
+        for link in found[: self.settings.careers_links_per_site]:
             if self._enough():
                 return
             await self._open(link, search, follow=False)
 
     def _keep(self, postings: list[dict[str, Any]], page_url: str, search: Search, *, found_from: str) -> None:
-        wanted = self.wanted or Wanted(search.role)
+        wanted = self.wanted or Wanted(search.role, search.levels or ENTRY_ONLY)
         reasons = []
         for posting in postings:
             reason = _rejection(
-                posting, page_url, wanted, now=self.now(), max_age_days=self.settings.careers_max_age_days
+                posting,
+                page_url,
+                wanted,
+                now=self.now(),
+                max_age_days=self.settings.careers_max_age_days,
+                meaning=self.meaning,
             )
             if reason is None:
                 fit = job_fit(
-                    clean_html(_text(posting.get("title"))), clean_html(_text(posting.get("description"))), wanted
+                    clean_html(_text(posting.get("title"))),
+                    clean_html(_text(posting.get("description"))),
+                    wanted,
+                    self.meaning,
                 )
                 self.items.append(
                     {
