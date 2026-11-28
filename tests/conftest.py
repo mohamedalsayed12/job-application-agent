@@ -4,9 +4,11 @@ import os
 import re
 import zlib
 from collections.abc import Iterator
+from datetime import timedelta
 from pathlib import Path
 
 import pytest
+import time_machine
 from alembic.config import Config
 from sqlalchemy import text
 from sqlalchemy.engine import Engine
@@ -85,6 +87,20 @@ class WordEmbedder:
 def _no_real_embedding_model(monkeypatch: pytest.MonkeyPatch) -> None:
     """Tests never download or load the embedding model."""
     monkeypatch.setattr(semantic, "local_embedder", WordEmbedder)
+
+
+@pytest.fixture(autouse=True)
+def _clock_on_the_fixture_timeline() -> Iterator[None]:
+    """Fixtures are dated around DAY_1 (tests/jobs.py), but web routes read the real clock.
+
+    Without this, every route that checks freshness (jobs count as recent for 48 hours) starts
+    failing two days after DAY_1. The clock starts an hour after DAY_1 and keeps ticking, so
+    timeouts, throttles and session ages still see time pass.
+    """
+    from tests.jobs import DAY_1
+
+    with time_machine.travel(DAY_1 + timedelta(hours=1), tick=True):
+        yield
 
 
 @pytest.fixture(autouse=True)
