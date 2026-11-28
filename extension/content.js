@@ -279,9 +279,22 @@
     el.textContent = text;
   }
 
+  function isShown(el) {
+    return el.getClientRects().length > 0 && getComputedStyle(el).visibility !== "hidden";
+  }
+
+  // Real buttons first, then link- or div-buttons. A container is never the one to outline, even when its
+  // text includes the button's ("Submit"): that is a wrapper, often a hidden step of the form.
+  function submitControls() {
+    const controls = [...document.querySelectorAll("button, input")];
+    const loose = [...document.querySelectorAll("a, div, span")].filter(
+      (el) => !el.querySelector("button, input, a, div, span"),
+    );
+    return [...controls, ...loose].filter((el) => isSubmitControl(el) && isShown(el));
+  }
+
   function highlightSubmit() {
-    for (const el of document.querySelectorAll("button, input, a, div, span")) {
-      if (!isSubmitControl(el)) continue;
+    for (const el of submitControls()) {
       el.scrollIntoView({ block: "center" });
       el.style.setProperty("outline", "3px solid #0a7");
       el.style.setProperty("outline-offset", "3px");
