@@ -1,4 +1,4 @@
-> **Portfolio overview** — A job-discovery and application-management backend built around a real applicant workflow. It collects listings from LinkedIn and Indeed through Apify, manages accounts and candidate preferences, and enforces a budget limit before paid collection runs. This repository is an evolving MVP, not a claim of production deployment.
+> **Portfolio overview** — A job-discovery and application-management backend built around a real applicant workflow. It collects listings from LinkedIn and Indeed through Apify and from Google Jobs and employers' own careers pages through SerpAPI, cleans and quality-checks them, matches them to each person's profile, and helps with the application (AI fit reports, tailored CVs, a browser extension that fills forms but never submits them). Every paid call is reserved against a monthly budget first. This repository is an evolving MVP, not a claim of production deployment.
 >
 > **Why this matters:** job searches fragment across sources, repeat the same searches, and make it difficult to track relevant opportunities. I structured the API around user profiles, repeatable collection jobs, explicit cost controls, and testable persistence.
 >
@@ -8,9 +8,27 @@
 
 # Job Application Agent (MVP)
 
-Step 0 scaffold: FastAPI + SQLAlchemy 2 + PostgreSQL 16 + Alembic + uv.
+FastAPI + SQLAlchemy 2 + PostgreSQL 16 + Alembic + uv. Source of truth for product scope and the
+numbered decisions (D1, D2, …) referred to below: [`MVP.md`](./MVP.md).
 
-Source of truth for product scope: [`MVP.md`](./MVP.md).
+## Architecture
+
+Two processes share one Postgres database:
+
+- **Web app** (`app.main`, routes in `app/api/`): server-rendered pages for registration and the
+  sign-up wizard, profile and CVs, listings, job pages, applications, interview practice and the
+  admin quality report, plus a small JSON API for the browser extension.
+- **Worker** (`app.worker`): one cycle collects from every due source (`app/linkedin.py`,
+  `app/indeed.py`, `app/google_jobs.py`, `app/careers.py`), then cleans (`app/cleaning`), checks
+  quality (`app/quality`), maps skills (`app/skills`) and matches jobs to people (`app/matching`).
+  It then runs the fake-listing check (`app/verify`), the AI judge and fit reports, CV tailoring
+  (`app/tailor`), interview research (`app/interview`) and outreach drafts (`app/outreach`).
+  What is due comes from the database, so a worker that was off catches up on its next run.
+
+Every outbound request goes through one fetch gateway (`app/fetch/gateway.py`: HTTPS only,
+no private addresses, an allowlist for APIs, robots.txt, redirect and 16 MB size caps), and every paid call is reserved against `budget_policy` by the budget
+gate (`app/budget`) before it is made. The Chrome extension in `extension/` reads the employer's
+form, asks the API for a fill plan, and fills it; it never presses Next or Submit.
 
 ## Prerequisites
 
@@ -112,9 +130,19 @@ Before the site is public:
 
 ### 6. Run tests
 
+With the Postgres container from step 1 running:
+
 ```bash
+uv run playwright install chromium   # once, for the browser-extension test
 uv run pytest
 ```
+
+The tests never touch the database in `DATABASE_URL`: `tests/conftest.py` swaps in a separate
+`job_app_agent_test` database on the same server, creates it if needed and migrates it to head.
+Each test runs in a transaction that is rolled back. Tests use a fake embedding model and fake
+HTTP transports, so they make no network calls, and the clock is pinned to the fixtures' dates.
+The extension test opens a real (headed) Chromium; CI runs it under `xvfb-run`
+(`.github/workflows/tests.yml`).
 
 ## Daily collection
 
@@ -136,8 +164,8 @@ finish within 15 minutes is stopped.
 
 Set `APIFY_API_TOKEN` and optionally `SERPAPI_API_KEY` first. Each run is reserved against the
 monthly money cap before it starts. Apify costs settle at what Apify reports; SerpAPI settles at
-the configured search ceiling. A LinkedIn run reserves up to £0.07, so 10 titles a day for one
-person in one place come to about £21 a month. Raise `budget_policy.money_cap` to suit.
+the configured search ceiling. A LinkedIn run (up to 100 jobs) reserves up to £0.12, so 10 titles a
+day for one person in one place come to about £36 a month. Raise `budget_policy.money_cap` to suit.
 
 
 ### Jobs on company websites (D69)
@@ -280,7 +308,6 @@ each ported file names the file it came from and what was changed.
 
 ## Notes
 
-- Monthly budget is unset until B1; paid calls, including Apify searches, stay blocked (stubs in `.env.example`).
+- A fresh database has no monthly money cap, so every paid call (Apify, SerpAPI, Anthropic) stays blocked until a row with `money_cap` is added to `budget_policy`.
 - Milestone 1 tables land in revision `0002_milestone1_schema` (`app/models.py`). Unique-key proofs are in `tests/test_unique_keys.py`.
-- Tests assume an empty database. Once jobs have been collected, point tests at a separate one: `DATABASE_URL=postgresql+psycopg://…/job_app_agent_test uv run pytest`.
 - Admin: set `ADMIN_KEY`, log in at `/admin/login` (or send header `X-Admin-Key` on GETs) to open `/admin/quality`. Expected salary is a matching preference only (D3).
