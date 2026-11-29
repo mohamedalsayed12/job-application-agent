@@ -204,7 +204,14 @@ async function fillTab(tabId, applicationId, { auto = false } = {}) {
           : `Filled ${result.filled} field(s).${drafted} Check the form, go on to the next page if there is one, and press Submit yourself.`,
       );
     }
-    return { ok: true, filled: result.filled, drafted: result.drafted || 0, skipped: result.skipped || [], missing };
+    return {
+      ok: true,
+      filled: result.filled,
+      drafted: result.drafted || 0,
+      skipped: result.skipped || [],
+      missing,
+      highlighted: result.highlighted || null,
+    };
   } finally {
     busy.delete(tabId);
   }

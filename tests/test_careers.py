@@ -29,7 +29,9 @@ from app.cleaning.normalize import normalize_job
 from app.core.config import Settings
 from app.fetch.gateway import FetchGateway
 from app.linkedin import Search
+from app.matching.match import TitleMeaning
 from app.models import (
+    ExperienceLevel,
     ApplicantSkill,
     BudgetPolicy,
     FetchOutcome,
@@ -142,7 +144,7 @@ async def _collect(session: Session, web: _Web, *, applicant_id: object, at=DAY_
 
 
 def test_the_google_query_names_the_role_at_entry_level_and_leaves_out_linkedin_and_indeed() -> None:
-    query = google_query(Search("Junior Backend Developer", "Manchester"))
+    query = google_query(Search("Junior Backend Developer", "Manchester", frozenset({ExperienceLevel.entry})))
     # Not in quotes, so Google also returns similar titles.
     assert query.startswith('Backend Developer (graduate OR junior OR "entry level") Manchester careers')
     assert "-site:linkedin.com" in query
@@ -177,17 +179,40 @@ def test_a_job_must_be_on_the_employers_own_site_or_its_tracking_system() -> Non
     assert not employer_site(_posting(company="Beta Labs", company_url=None), "https://jobs-aggregator.example/1")
 
 
+class _CloseTo:
+    """Stands in for the title model (D67): the listed titles sit on the role's axis, every other title away from it."""
+
+    def __init__(self, role: str, close: set[str]) -> None:
+        self.near = {role.casefold(), *(title.casefold() for title in close)}
+
+    def passages(self, texts: list[str]) -> list[list[float]]:
+        return [[1.0, 0.0] if text in self.near else [0.0, 1.0] for text in texts]
+
+
 def test_the_same_or_a_similar_title_fits_the_role() -> None:
     backend = Wanted("Backend Developer")
     advert = "Build APIs."
-    assert job_fit("Graduate Back-end Developer (Python)", advert, backend) == "exact"
-    assert job_fit("Junior Backend Engineer", advert, Wanted("Graduate Backend Developer")) == "exact"
-    assert job_fit("Graduate Software Engineer", advert, backend) == "similar"
-    assert job_fit("Junior Python Engineer", advert, backend) == "similar"
-    assert job_fit("Graduate Full Stack Developer", advert, backend) == "similar"
-    assert job_fit("Graduate Data Analyst", advert, backend) is None
-    assert job_fit("Sales Engineer", advert, backend) is None
-    assert job_fit("Backend Developer Internship", advert, backend) is None
+    close = {"Graduate Software Engineer", "Junior Python Engineer", "Graduate Full Stack Developer", "Sales Engineer"}
+    meaning = TitleMeaning(lambda: _CloseTo("Backend Developer", close))
+    assert job_fit("Graduate Back-end Developer (Python)", advert, backend, meaning) == "exact"
+    assert job_fit("Junior Backend Engineer", advert, Wanted("Graduate Backend Developer"), meaning) == "exact"
+    assert job_fit("Graduate Software Engineer", advert, backend, meaning) == "similar"
+    assert job_fit("Junior Python Engineer", advert, backend, meaning) == "similar"
+    assert job_fit("Graduate Full Stack Developer", advert, backend, meaning) == "similar"
+    assert job_fit("Graduate Data Analyst", advert, backend, meaning) is None
+    # Close in meaning is not enough when the title names a different job, or has no entry-level evidence.
+    assert job_fit("Sales Engineer", advert, backend, meaning) is None
+    assert job_fit("Backend Developer Internship", advert, backend, meaning) is None
+
+
+def test_the_levels_behind_a_search_decide_which_titles_fit() -> None:
+    advert = "Build APIs."
+    assert job_fit("Backend Developer", advert, Wanted("Backend Developer")) is None  # entry level needs evidence
+    mid = Wanted("Backend Developer", frozenset({ExperienceLevel.entry, ExperienceLevel.mid}))
+    assert job_fit("Backend Developer", advert, mid) == "exact"
+    assert job_fit("Backend Developer Internship", advert, mid) is None
+    intern = Wanted("Backend Developer", frozenset({ExperienceLevel.internship}))
+    assert job_fit("Backend Developer Internship", advert, intern) == "exact"
 
 
 def _skilled(session: Session, skills: tuple[str, ...]) -> object:

@@ -64,7 +64,9 @@ class _Handler(BaseHTTPRequestHandler):
                 else:
                     step = {"field_id": field["id"], "action": "fill", "value": "Ada Lovelace", "source": "answers"}
                 steps.append(step)
-            self._json({"status": "ready_to_fill", "plan": {"steps": steps, "missing": [], "attach": []}, "notice": NOTICE})
+            # Like the real endpoint, the plan is sent both nested and spread at the top level.
+            plan = {"steps": steps, "missing": [], "attach": []}
+            self._json({"status": "ready_to_fill", "plan": plan, "notice": NOTICE, **plan})
             return
         if path.endswith("/status"):
             self._json({"ok": True})
@@ -121,16 +123,26 @@ def test_extension_fills_local_forms_and_never_submits(extension_app, tmp_path) 
             )
             page = context.pages[0] if context.pages else context.new_page()
             for name in ("plain.html", "multi.html", "div.html", "continue.html"):
+                # A fill arms the tab, and an armed tab fills each new page by itself. Disarm it so
+                # this loop checks one explicit fill per page instead of racing the automatic one.
+                worker.evaluate("async () => { await chrome.storage.session.set({ armed: {} }); }")
                 page.goto(f"{extension_app}/{name}")
                 page.bring_to_front()
-                result = worker.evaluate("() => fillActiveTab()")
-                assert result["ok"] is True, result
-                assert result.get("highlighted") == "submit", result
+                result = worker.evaluate("(id) => fillActiveTab(id)", APP_ID)
+                assert result["ok"] is True, (name, result)
+                if name == "multi.html":
+                    # D70/D75: the extension never presses Next either. The person moves on, and the hidden
+                    # step's wrapper is not outlined in place of a Submit button nobody can see yet.
+                    assert result.get("highlighted") is None, result
+                    assert page.input_value("[name=first_name]") == "Ada Lovelace"
+                    assert page.evaluate("() => window.__next") == 0
+                    assert page.evaluate("() => window.__submitted") == 0
+                    assert not page.is_visible("#step2")
+                    assert page.locator("[data-jaa-highlight]").count() == 0
+                    continue
+                assert result.get("highlighted") == "submit", (name, result)
                 page.wait_for_selector("#jaa-fill-notice")
                 page.wait_for_selector("#submit[data-jaa-highlight=submit]")
                 _filled(page, email="ada@example.com", cv=name not in ("div.html", "continue.html"))
-                if name == "multi.html":
-                    assert page.evaluate("() => window.__next") == 1
-                    assert page.is_visible("#step2")
         finally:
             context.close()

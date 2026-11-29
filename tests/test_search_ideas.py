@@ -8,9 +8,11 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.api.profile import add_ideas
+from app.applicants.profile import MAX_ROLES
 from app.applicants.search_ideas import ProfileAsk, RoleIdea, SearchIdeas, checked
 from app.core.config import Settings
 from app.models import ApplicantPreference, SpendKind, SpendLedger
+from tests.auth import sign_up
 from tests.test_cv_read import _Claude, _fields, _money, client  # noqa: F401
 from tests.test_profile import PASSWORD
 
@@ -101,7 +103,8 @@ FORM = {
 
 
 async def _register(client: httpx.AsyncClient) -> None:  # noqa: F811
-    assert (await client.post("/register", data={"email": "ideas@example.com", "password": PASSWORD})).status_code == 303
+    # Registering alone leaves the email unconfirmed, and the profile pages need a confirmed login.
+    assert (await sign_up(client, "ideas@example.com", PASSWORD)).status_code == 303
 
 
 async def test_d64_suggestions_fill_the_form_and_save_nothing(
@@ -115,7 +118,8 @@ async def test_d64_suggestions_fill_the_form_and_save_nothing(
     assert "Junior Python Developer\nGraduate Data Analyst\nJunior Business Analyst</textarea>" in response.text
     assert "Manchester\nSalford\nStockport</textarea>" in response.text
     assert "Graduate Data Analyst (from your SQL, Excel)" in response.text
-    assert "your profile runs 9 LinkedIn searches a day, costing up to £0.63" in response.text
+    # 9 searches at the D72 ceiling of 100 results each: 9 × (100 × £0.001 + £0.02).
+    assert "your profile runs 9 LinkedIn searches a day, costing up to £1.08" in response.text
     assert "<PROFILE_DATA>" in claude.sent and "ideas@example.com" not in claude.sent
     assert session.scalar(select(ApplicantPreference)) is None
     spend = session.scalars(select(SpendLedger).where(SpendLedger.kind == SpendKind.ai_search_ideas)).all()
@@ -143,11 +147,11 @@ async def test_d64_with_no_money_left_the_profile_is_not_sent(
 
 
 def test_d64_suggestions_stop_at_the_profile_limits() -> None:
-    full = _fields(target_roles="\n".join(f"Role {n}" for n in range(10)), locations="Manchester")
+    full = _fields(target_roles="\n".join(f"Role {n}" for n in range(MAX_ROLES)), locations="Manchester")
     merged, notice = add_ideas(full, SearchIdeas((RoleIdea("Graduate Data Analyst", ("SQL",)),), ("Salford",)), Settings())
-    assert merged.target_roles.count("\n") == 9
+    assert merged.target_roles.count("\n") == MAX_ROLES - 1
     assert merged.locations == "Manchester\nSalford"
-    assert "20 LinkedIn searches a day" in notice
+    assert f"{MAX_ROLES * 2} LinkedIn searches a day" in notice
 
 
 async def test_d64_unsaved_form_text_is_held_to_the_profile_limits(
